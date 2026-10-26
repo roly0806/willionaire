@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/roly/willionaire/pkg/guardrail"
 )
 
@@ -48,12 +49,26 @@ const (
 // 具體工具（例如 pkg/tools.GetDailyKLineTool）不需要 import 這個套件就能滿足
 // 這個介面——只要方法簽章符合，Go 會透過結構化型別自動判定滿足，避免
 // pkg/tools 與 pkg/workflow 互相 import 造成循環依賴。
+//
+// 2026-10-26（Stage 1+2 重構步驟 2）：補上 InputSchema()。對應
+// docs/WILLY_STUDY_ROADMAP.md Stage 1 筆記「對照現有程式碼的缺口」表格第一列：
+// 原本 Description() 回傳的一段文字是「用 prompt 說服模型」的土炮做法，
+// InputSchema() 回傳結構化的 JSON Schema（anthropic.ToolInputSchemaParam），
+// 是要餵進 Claude API 原生 tools 參數（anthropic.ToolUnionParam）用的，
+// 讓 API 層面就知道這個工具合法的參數形狀，而不是全部靠文字描述猜。
+// 這一步只是「新增能力」：Loop.Run 與 BuildInitialPrompt 目前還沒有改用它，
+// 仍是舊的字串拼接 prompt 流程，所以舊有 Tool 使用方式不受影響。
 type Tool interface {
-	// Name 回傳這個工具的名稱，對應 guardrail.ToolCall.Name，用於註冊表比對。
+	// Name 回傳這個工具的名稱，對應 guardrail.ToolCall.Name，用於註冊表比對；
+	// 之後（步驟 4）也會對應 anthropic tool_use content block 的 Name 欄位。
 	Name() string
 	// Description 回傳供組裝進 prompt 的工具說明文字（工具用途、參數格式），
 	// 給模型看，讓模型知道有哪些工具可用、怎麼呼叫。
 	Description() string
+	// InputSchema 回傳這個工具參數的 JSON Schema，供組裝進 anthropic.ToolUnionParam
+	// 的 input_schema 欄位。每個工具自己最清楚自己需要什麼參數，SDK/Claude
+	// 不會幫忙生成這段（見 Stage 1 筆記核心概念 4）。
+	InputSchema() anthropic.ToolInputSchemaParam
 	// Execute 執行這個工具一次呼叫，回傳結果字串（供塞進下一輪 prompt）或錯誤。
 	Execute(ctx context.Context, arguments map[string]string) (string, error)
 }

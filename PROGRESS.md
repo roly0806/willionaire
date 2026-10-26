@@ -11,7 +11,7 @@
 - **專案可 build / run / test**：✅（`go build ./...`、`go vet ./...`、`go test ./...` 皆可正常執行，`gofmt -l .` 乾淨）
 - **端到端手動驗證**：✅ 跑過 `go run ./cmd/main.go "分析 2330 最近走勢"`。因為 Claude API Key 尚未備妥（見下方開放問題），最後一步呼叫 Claude 失敗，但驗證了 Auto-Retry（重試 3 次）、錯誤逐層包裝（`llm` → `guardrail` → `workflow` → `main`）、Console + 檔案雙輸出、以及優雅退出（無 panic，`exit status 1`）皆正常運作。
 - **Git 狀態**：Day 2 變更已 commit（`ede7345`）；Day 3 完成的變更與 2026-10-11 的 SDK 換裝已 commit（`1597854`）。2026-10-26 確認 `git status` 乾淨、無未 commit 變更。
-- **2026-10-26 近況**：使用者已自行完成 Stage 3（`STRUCTURED_OUTPUT.md`）學習但忘記同步更新 `docs/WILLY_STUDY_ROADMAP.md`，已補上狀態標記（詳細筆記待補）。同時確認 Stage 1+2（`TOOL_USE.md` / `STOP_REASON_FALLBACK.md`）的架構決策**尚未落地到程式碼**——`pkg/llm.ClaudeCaller.Call` 仍是 `Call(ctx, prompt) (string, error)` 的陽春簽名、`pkg/workflow.Loop` 歷史仍是字串拼接、`pkg/guardrail.Output/Status` 仍是自製 JSON enum，完全沒有用到 SDK 原生 `tool_use`/`stop_reason`。已拍板啟動 Stage 1+2 重構，詳見下方「已確認（2026-10-26）」。
+- **2026-10-26 近況**：使用者已自行完成 Stage 3（`STRUCTURED_OUTPUT.md`）學習但忘記同步更新 `docs/WILLY_STUDY_ROADMAP.md`，已補上狀態標記（詳細筆記待補）。同時確認 Stage 1+2（`TOOL_USE.md` / `STOP_REASON_FALLBACK.md`）的架構決策**尚未落地到程式碼**——`pkg/llm.ClaudeCaller.Call` 仍是 `Call(ctx, prompt) (string, error)` 的陽春簽名、`pkg/workflow.Loop` 歷史仍是字串拼接、`pkg/guardrail.Output/Status` 仍是自製 JSON enum，完全沒有用到 SDK 原生 `tool_use`/`stop_reason`。已拍板啟動 Stage 1+2 重構，詳見下方「已確認（2026-10-26）」。**同日稍晚**已完成步驟 1～3（`pkg/llm.CreateMessage` 新增、`workflow.Tool` 補 `InputSchema()`、新增 `ask_user`/`give_up` terminal tools），詳見下方對應的「完成記錄」；`guardrail`/`Loop` 核心邏輯仍是舊版（步驟 4 才會動）。
 
 ---
 
@@ -36,7 +36,7 @@
 
 **已知限制**：`ANTHROPIC_API_KEY` 截至 2026-10-26 仍未取得，本輪重構只能靠 mock/unit test 驗證可行性，不會有真實端到端驗證（跟現有 Stage 0 以來的模式一致）。
 
-**目前進度**：步驟 1 已完成（見下方「步驟 1 完成記錄」），步驟 2～6 尚未開始。
+**目前進度**：步驟 1～3 已完成（見下方對應的「完成記錄」），步驟 4～6 尚未開始。
 
 ### 步驟 1 完成記錄（`pkg/llm`：新增 `CreateMessage`，支援 tools + 歷史陣列）
 
@@ -46,6 +46,27 @@
   - **刻意保留舊版 `Call()` 不動**：`guardrail.ModelCaller` 介面與 `workflow.Loop` 目前還是用 `Call()`，這一步只是「新增能力」，不是「替換」，所以全專案在這一步結束時仍可正常 `build`/`vet`/`test`，`cmd/main.go` 不受影響。等步驟 4（`workflow.Loop` 改用 `CreateMessage`、砍掉 `guardrail`）完成後，`Call()` 才會被移除。
 - `pkg/llm/claude_test.go`：新增 3 個測試，用 `httptest.Server` 驗證：(1) 多輪歷史 + tools 定義確實原封不動送進請求、回應的 `StopReason`/`Content`（含 `tool_use` block）原樣保留不被抽成字串；(2) `content` 為空陣列時不報錯（跟舊版 `Call` 行為刻意不同）；(3) API 回傳非 2xx 時錯誤訊息包含 Anthropic 原始錯誤文字。
 - **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`、`gofmt -l .` 全部通過（包含新測試 3 個全過）。
+
+### 步驟 2 完成記錄（`pkg/workflow.Tool` 補 `InputSchema()`，`GetDailyKLineTool` 補實作）
+
+- `pkg/workflow/workflow.go`：`Tool` 介面新增 `InputSchema() anthropic.ToolInputSchemaParam`。
+  - 跟 `Description()` 的分工：`Description()` 回傳的一段文字是「用 prompt 說服模型」的土炮做法（給模型看的人類可讀說明）；`InputSchema()` 回傳結構化 JSON Schema，是要餵進 Claude API 原生 `tools` 參數（`anthropic.ToolUnionParam`）用的，讓 API 層面就知道合法的參數形狀，呼應 `docs/WILLY_STUDY_ROADMAP.md` Stage 1 筆記「對照現有程式碼的缺口」表格。
+  - 刻意**只新增方法**：`Loop.Run` 與 `BuildInitialPrompt` 目前仍是舊的字串拼接 prompt 流程，完全沒有用到這個新方法，所以這一步結束時行為不變，只是讓型別介面多一個要求。
+- `pkg/tools/tools.go`：`GetDailyKLineTool` 補上 `InputSchema()`，回傳 `stock_id`（必填字串）的 schema，跟 `Description()` 用同一個常數 `argStockID`，避免兩處定義飄移。
+- 測試：`pkg/workflow/workflow_test.go` 的 `mockTool` 補上 `InputSchema()`（回傳空殼 schema，測試不驗證內容，只為了滿足介面）；`pkg/tools/tools_test.go` 新增 `TestGetDailyKLineTool_InputSchema_RequiresStockID`，驗證 `Required` 與 `Properties` 內容正確。
+- **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`、`gofmt -l .` 全部通過。
+
+### 步驟 3 完成記錄（新增 2 個 terminal tools：`ask_user` / `give_up`）
+
+- 新增 `pkg/workflow/terminal_tools.go`：`AskUserTool`（對應舊架構 `guardrail.StatusNeedsUserInput`）與 `GiveUpTool`（對應 `guardrail.StatusUnableToSolve`），各自有建構子 `NewAskUserTool()` / `NewGiveUpTool()`。
+  - **設計理由**（呼應 `docs/WILLY_STUDY_ROADMAP.md` Stage 2 筆記核心概念 4）：`stop_reason == end_turn` 沒辦法區分「真的做完」「缺資訊需要使用者補充」「判斷自己無法解決」這三種業務情境——三者都可能只是模型寫一段文字然後 `end_turn`。與其靠分析文字內容猜語意，改用明確的工具呼叫把後兩種情境結構化：呼叫後 `stop_reason` 會變成 `tool_use`，且可用 `tool_use` block 的 `Name` 欄位精準分辨是哪一種，不需要猜。
+  - 放在 `pkg/workflow`（不是 `pkg/tools`）：這兩個是「流程控制」工具，不呼叫任何外部 API，純粹代表 Agent Loop 的退場信號，跟 FinMind 這種外部資料工具的定位不同。
+  - `Description()` 內容著重在**明確的觸發條件**（呼應核心概念 5：`description` 是教模型「何時該呼叫我」的主要機制），而非像 `GetDailyKLineTool.Description()` 那樣著重在「這個工具能做什麼」。
+  - `InputSchema()`：`ask_user` 必填 `question`（字串），`give_up` 必填 `reason`（字串）。
+  - **`Execute()` 刻意是空殼實作**（回傳固定格式的確認字串，例如 `"已向使用者提出問題：%s"`），不是正式的退場邏輯——按照已確認的 6 步驟規劃，真正讓 `Loop` 依工具名稱辨識並中止迴圈的邏輯，是步驟 4（砍掉 `guardrail.Status`、改用 `stop_reason` + 工具名稱做巢狀 switch-case 分派）才會做的事。理論上步驟 4 完成後，`Loop` 會在呼叫到 `Execute()` 之前就先攔截這兩個工具名稱、直接退場。
+- `pkg/workflow/terminal_tools_test.go`：涵蓋兩個工具的 `Name()`/`Description()`（含參數名稱）/`InputSchema()`（`Required`/`Properties` 內容）/`Execute()`（固定格式回傳），以及 `TestTerminalTools_SatisfyToolInterfaceAndRegistry`（確認兩者真的滿足 `workflow.Tool` 介面、能被 `NewLoop` 塞進工具註冊表）。
+- **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`、`gofmt -l .` 全部通過。
+- **尚未接線**：`cmd/main.go` 目前還沒把這兩個新工具加進 `availableTools` 傳給 `NewLoop`——這是刻意的，因為 `Loop.Run` 現在還是靠 `guardrail.ParseWithRetry` 解析自製 JSON 格式，就算把這兩個工具塞進去，模型也不會知道怎麼透過 Claude 原生 `tool_use` 機制呼叫它們（目前的 `BuildInitialPrompt` 也還沒有用到任何工具的 `InputSchema()`）。真正接線留給步驟 4。
 
 ---
 

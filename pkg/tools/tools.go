@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/roly/willionaire/pkg/httpclient"
 )
 
@@ -207,6 +208,22 @@ func (t *GetDailyKLineTool) Description() string {
 		"- %s：查詢指定台股股票代號最近 %d 個交易日的日 K 線資料（開/高/低/收/量）。\n  參數：{\"%s\": \"股票代號，例如 2330\"}",
 		toolNameGetDailyKLine, DefaultDailyKLineCount, argStockID,
 	)
+}
+
+// InputSchema 回傳 get_daily_kline 的參數 JSON Schema（見 pkg/workflow.Tool 的
+// InputSchema() 說明，2026-10-26 Stage 1+2 重構步驟 2 新增）：唯一參數是必填的
+// stock_id 字串，跟 Description() 裡人類可讀的參數說明對應同一個常數
+// （argStockID），避免兩處定義飄移。
+func (t *GetDailyKLineTool) InputSchema() anthropic.ToolInputSchemaParam {
+	return anthropic.ToolInputSchemaParam{
+		Properties: map[string]any{
+			argStockID: map[string]any{
+				"type":        "string",
+				"description": "台股股票代號，例如 2330",
+			},
+		},
+		Required: []string{argStockID},
+	}
 }
 
 // Execute 執行這個工具：從 arguments 取出 stock_id，呼叫 FinMind 查詢日 K 線，

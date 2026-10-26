@@ -211,6 +211,22 @@ func TestGetDailyKLineTool_Description_ContainsNameAndArg(t *testing.T) {
 	}
 }
 
+func TestGetDailyKLineTool_InputSchema_RequiresStockID(t *testing.T) {
+	tool := &GetDailyKLineTool{fetcher: &mockKLineFetcher{}}
+	schema := tool.InputSchema()
+
+	if len(schema.Required) != 1 || schema.Required[0] != "stock_id" {
+		t.Errorf("預期 Required 僅包含 stock_id，實際為 %v", schema.Required)
+	}
+	props, ok := schema.Properties.(map[string]any)
+	if !ok {
+		t.Fatalf("預期 Properties 為 map[string]any，實際為 %T", schema.Properties)
+	}
+	if _, ok := props["stock_id"]; !ok {
+		t.Errorf("預期 Properties 包含 stock_id 欄位定義，實際為 %v", props)
+	}
+}
+
 func TestGetDailyKLineTool_Execute_Success(t *testing.T) {
 	fetcher := &mockKLineFetcher{
 		returnData: []DailyKLine{

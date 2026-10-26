@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/roly/willionaire/pkg/guardrail"
 )
 
@@ -38,6 +39,13 @@ type mockTool struct {
 
 func (t *mockTool) Name() string        { return t.name }
 func (t *mockTool) Description() string { return t.description }
+
+// InputSchema 回傳一個最小合法的空 schema——這個測試檔不驗證 schema 內容，
+// 只需要滿足 Tool 介面（2026-10-26 Stage 1+2 重構步驟 2 新增此方法）。
+func (t *mockTool) InputSchema() anthropic.ToolInputSchemaParam {
+	return anthropic.ToolInputSchemaParam{}
+}
+
 func (t *mockTool) Execute(_ context.Context, arguments map[string]string) (string, error) {
 	t.calls = append(t.calls, arguments)
 	if t.returnErr != nil {
