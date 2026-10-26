@@ -1,7 +1,13 @@
 // Willionaire — 台股盤後分析 AI Agent Harness
 //
 // Day3：串接 Naive Agent Loop（pkg/workflow）、FinMind Tool（pkg/tools）
-// 與 Claude ModelCaller（pkg/llm），並改用 CLI 參數接收使用者的初始問題。
+// 與 Claude LLM Provider（pkg/llm），並改用 CLI 參數接收使用者的初始問題。
+//
+// 2026-10-26（Stage 1+2 重構步驟 4）：workflow.Loop.Run 的簽章從
+// (ctx, prompt string) (*guardrail.Output, error) 改成
+// (ctx, userQuestion string) (*workflow.Result, error)——不再需要先組一大段
+// 包含 Output Schema 指令的 prompt 字串，直接把使用者問題傳進去即可，工具說明
+// 交給 workflow.NewLoop 內部組裝 Claude 原生 tools 參數。
 package main
 
 import (
@@ -52,21 +58,20 @@ func main() {
 
 	caller := llm.NewClaudeCallerFromEnv()
 	finMind := tools.NewFinMindClient()
+	// ask_user / give_up 兩個 terminal tools 不需要在這裡手動加入——
+	// workflow.NewLoop 會自動註冊它們（見 pkg/workflow/workflow.go 的
+	// NewLoop 說明），這裡只需要列出業務工具。
 	availableTools := []workflow.Tool{tools.NewGetDailyKLineTool(finMind)}
 
 	loop := workflow.NewLoop(caller, availableTools, log)
-	prompt := workflow.BuildInitialPrompt(question, availableTools)
 
-	out, err := loop.Run(context.Background(), prompt)
+	result, err := loop.Run(context.Background(), question)
 	if err != nil {
 		slog.Error("agent loop 執行失敗", "error", err)
 		os.Exit(1)
 	}
 
 	fmt.Println("=== Agent 最終輸出 ===")
-	fmt.Printf("Status:  %s\n", out.Status)
-	fmt.Printf("Thought: %s\n", out.Thought)
-	if len(out.ToolCalls) > 0 {
-		fmt.Printf("ToolCalls: %+v\n", out.ToolCalls)
-	}
+	fmt.Printf("Status:  %s\n", result.Status)
+	fmt.Printf("Message: %s\n", result.Message)
 }

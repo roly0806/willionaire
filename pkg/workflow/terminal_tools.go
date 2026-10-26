@@ -12,13 +12,15 @@
 // ——不呼叫任何外部 API，純粹代表 Agent Loop 的退場信號，跟 FinMind 這種
 // 外部資料工具的定位不同。
 //
-// 這一步刻意只讓它們「滿足 Tool 介面」（空殼 Execute，見下方說明），不是真正
-// 落地的退場邏輯——按照已確認的 6 步驟規劃，真正讓 Loop 依工具名稱辨識並中止
-// 迴圈的邏輯，是步驟 4（砍掉 guardrail.Status、改用 stop_reason + 工具名稱做
-// 巢狀 switch-case 分派）才會做的事。理論上步驟 4 完成後，Loop 在真的呼叫到
-// Execute() 之前就會先攔截 ask_user/give_up 這兩個名稱、直接退場，不會真的
-// 執行到這裡的 Execute()；這裡的回傳值只是為了讓型別滿足介面、避免 nil
-// panic，不代表任何「正式」的業務邏輯。
+// 這一步（步驟 3）刻意只讓它們「滿足 Tool 介面」（空殼 Execute，見下方說明），
+// 不是真正落地的退場邏輯——真正讓 Loop 依工具名稱辨識並中止迴圈的邏輯，是步驟 4
+// （見 workflow.go 的 Loop.handleToolUse）才做的事。
+//
+// 2026-10-26 步驟 4 完成後確認：Loop.handleToolUse 會在查 l.Tools 註冊表之前，
+// 先用內層 switch-case 比對 toolNameAskUser / toolNameGiveUp 並直接回傳終態
+// Result，所以這兩個工具的 Execute() 實際上**保證不會被 Loop 呼叫到**；這裡的
+// 回傳值純粹是為了讓型別滿足 Tool 介面（避免 nil panic），不代表任何「正式」
+// 的業務邏輯，也沒有任何程式碼路徑會用到它的回傳值。
 package workflow
 
 import (

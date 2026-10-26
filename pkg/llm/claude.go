@@ -1,9 +1,12 @@
-// Package llm 提供 guardrail.ModelCaller 的具體 LLM Provider 實作。
+// Package llm 提供 pkg/workflow.MessageCreator 的具體 LLM Provider 實作。
 //
 // Day3 決策記錄：DESIGN.md 的目錄結構原本沒有規劃這個套件，是 Day3 才新增的。
-// pkg/guardrail 只定義了 ModelCaller 介面（Call(ctx, prompt) (string, error)），
+// 當時的 pkg/guardrail 只定義了 ModelCaller 介面（Call(ctx, prompt) (string, error)），
 // 具體要呼叫哪個 SDK/API 需要一個實際落地的地方，因此新增 pkg/llm 承接這件事，
-// 讓 pkg/workflow 保持「只依賴介面、不綁定特定 Provider」的原則。
+// 讓 pkg/workflow 保持「只依賴介面、不綁定特定 Provider」的原則。這個分工原則
+// 延續至今，只是 2026-10-26 Stage 1+2 重構後，pkg/guardrail 整個套件已移除，
+// 消費端的介面改成定義在 pkg/workflow 的 MessageCreator（見下方與
+// workflow.go 的說明）。
 //
 // 2026-10-11 更新（SDK 換裝，詳見 docs/WILLY_STUDY_ROADMAP.md 的 SDK 選擇決策）：
 // 改用官方 github.com/anthropics/anthropic-sdk-go 取代原本手刻的 net/http 呼叫。
@@ -25,10 +28,9 @@
 //     1. 它跟真正的 tool_use 機制（Stage 1 的主題）互斥，要怎麼取捨需要等
 //     讀完 TOOL_USE.md 才能決定（例如改用 SDK 原生的 tool_use + tool_choice，
 //     或是保留 structured output 但用 SDK 的型別重做）。
-//     2. workflow 層的 guardrail.ParseWithRetry 本來就有 Auto-Retry 當
-//     defense-in-depth，拿掉 output_config 不影響現有流程能不能動，只是
-//     少了一層 API 端的強制力，純靠 prompt 文字指示（見
-//     pkg/workflow.outputSchemaInstruction）。
+//     2. workflow 層的 guardrail.ParseWithRetry（已於 2026-10-26 移除）本來
+//     就有 Auto-Retry 當 defense-in-depth，拿掉 output_config 不影響現有
+//     流程能不能動，只是少了一層 API 端的強制力，純靠 prompt 文字指示。
 //   - ContentBlock 的多型解析（text/tool_use/... 混雜的陣列）交給 SDK 的
 //     ContentBlockUnion.AsText() 等 accessor 處理，不用自己寫
 //     UnmarshalJSON（呼應 WILLY_STUDY_ROADMAP.md Stage 0 筆記提到的「做法 B」）。
@@ -36,23 +38,26 @@
 // 目前狀態：使用者尚未訂閱 Anthropic API，本檔案只完成程式碼串接，
 // 尚未經過真實 API 呼叫驗證。API Key 透過環境變數 ANTHROPIC_API_KEY 注入
 // （anthropic.NewClient 的預設行為）；若未設定，ClaudeCaller 仍可建立成功，
-// 只會在真正呼叫 Call() 時因為缺少認證資訊收到 Anthropic 回傳的錯誤——這是
-// 刻意的設計，讓 pkg/workflow 可以先串接、編譯、測試（透過 mock），不因為
-// 金鑰未備妥而卡住開發。
+// 只會在真正呼叫 CreateMessage() 時因為缺少認證資訊收到 Anthropic 回傳的
+// 錯誤——這是刻意的設計，讓 pkg/workflow 可以先串接、編譯、測試（透過 mock），
+// 不因為金鑰未備妥而卡住開發。
 //
 // 2026-10-26 更新（Stage 1+2 架構重構，步驟 1）：新增 CreateMessage()，
 // 支援 tools 參數與多輪訊息歷史（[]anthropic.MessageParam），並回傳完整的
 // *anthropic.Message（含 StopReason），取代舊版 Call() 只能單輪純文字進出的
-// 限制。這是刻意拆小的第一步：只新增方法，不動舊版 Call()，讓
-// guardrail.ModelCaller / workflow.Loop 在這一步結束時仍維持原樣、整個專案
-// 仍可正常 build/vet/test。等 workflow.Loop 改用 CreateMessage() 之後（見
-// PROGRESS.md「已確認（2026-10-26）」步驟 4），舊版 Call() 才會被移除。
+// 限制。步驟 1 當時刻意只新增方法、不動舊版 Call()，讓專案在那一步結束時仍可
+// 正常 build/vet/test。
+//
+// 2026-10-26 更新（步驟 4，最後一步）：workflow.Loop 已改用 CreateMessage()
+// 維護 []anthropic.MessageParam 歷史、依 StopReason 判斷下一步，舊版 Call()
+// 已經沒有任何呼叫端在用，因此這裡把它整個移除（連同 pkg/guardrail 套件一起
+// 移除，詳見 PROGRESS.md 步驟 4 完成記錄）。ClaudeCaller 現在只保留
+// CreateMessage() 這一個對外方法。
 package llm
 
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -69,12 +74,12 @@ const (
 	defaultRequestTimeout = 60 * time.Second
 )
 
-// ClaudeCaller 是 guardrail.ModelCaller 的 Anthropic Claude 實作。
+// ClaudeCaller 是 pkg/workflow.MessageCreator 的 Anthropic Claude 實作。
 //
 // 內部改用官方 anthropic-sdk-go 的 Client（取代原本手刻的 net/http 呼叫，
-// 見上方套件說明）。ClaudeCaller 完全不 import pkg/guardrail——
-// 單純因為 Call 方法簽章符合 guardrail.ModelCaller 介面，Go 用結構化型別
-// 自動判定滿足該介面，兩個套件不需要互相依賴。
+// 見上方套件說明）。ClaudeCaller 完全不 import pkg/workflow——
+// 單純因為 CreateMessage 方法簽章符合 workflow.MessageCreator 介面，Go 用
+// 結構化型別自動判定滿足該介面，兩個套件不需要互相依賴。
 type ClaudeCaller struct {
 	client    anthropic.Client
 	model     anthropic.Model
@@ -93,54 +98,22 @@ func NewClaudeCallerFromEnv() *ClaudeCaller {
 	}
 }
 
-// Call 實作 guardrail.ModelCaller：帶著 prompt 呼叫 Claude，回傳模型的原始文字回應。
+// CreateMessage 是支援原生 tool_use 的呼叫方法（Stage 1+2 架構重構新增，見上方套件說明），
+// 也是 ClaudeCaller 目前唯一的對外方法（舊版 Call() 已於步驟 4 移除）。
 //
-// 目前維持 Stage 0 等級的陽春呼叫：單一 user 訊息、不帶 tools、不帶
-// output_config。多輪對話歷史陣列、tool_use/tool_result、依 stop_reason
-// 判斷下一步，留給 Stage 1/2 的架構重構（見 docs/WILLY_STUDY_ROADMAP.md）。
-func (c *ClaudeCaller) Call(ctx context.Context, prompt string) (string, error) {
-	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
-		Model:     c.model,
-		MaxTokens: c.maxTokens,
-		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock(prompt)),
-		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("llm: 呼叫 Claude API 失敗: %w", err)
-	}
-
-	// resp.Content 是多型的 ContentBlockUnion 陣列（text/tool_use/... 混雜）；
-	// 目前還沒有 tools，理論上只會有 text block，但保守起見用 Type 判斷後
-	// 把所有 text block 串接起來，而不是只取第一個，避免漏掉內容。
-	var text strings.Builder
-	for _, block := range resp.Content {
-		if block.Type == "text" {
-			text.WriteString(block.AsText().Text)
-		}
-	}
-	if text.Len() == 0 {
-		return "", fmt.Errorf("llm: Claude 回應沒有文字內容")
-	}
-
-	return text.String(), nil
-}
-
-// CreateMessage 是支援原生 tool_use 的呼叫方法（Stage 1+2 架構重構新增，見上方套件說明）。
-//
-// 跟上面 Call（Stage 0 等級）的差異：
+// 設計要點：
 //   - messages：完整的多輪對話歷史，由呼叫端（workflow.Loop）自己維護與累加
 //     （例如每輪工具呼叫往陣列多塞 assistant(tool_use) + user(tool_result) 一組），
 //     CreateMessage 本身不做任何歷史管理，純粹把傳入的陣列原封不動送給 API。
 //   - tools：這次請求要帶的工具定義，讓 Claude 可能回傳 stop_reason=tool_use
-//     搭配 tool_use content block；若不需要工具（例如之後要做的 Stage 3 情境），
-//     傳 nil 或空 slice 即可，SDK 會省略 tools 欄位。
+//     搭配 tool_use content block；若不需要工具，傳 nil 或空 slice 即可，
+//     SDK 會省略 tools 欄位。
 //   - 回傳值：完整的 *anthropic.Message，刻意不在這裡抽出文字或判斷 stop_reason——
 //     那是呼叫端的責任（呼應 docs/WILLY_STUDY_ROADMAP.md Stage 2 筆記「兩層架構
 //     分工」：pkg/llm 只處理 transport 層，不認識任何工具、也不做業務判斷）。
-//     正因如此，「回應內容是空的」在這裡不算錯誤（不像 Call 那樣會回報錯誤）——
-//     例如純 tool_use 回應時 content 可能只有 tool_use block、沒有 text block，
-//     這是正常情況，不該被 pkg/llm 擋下來。
+//     正因如此，「回應內容是空的」在這裡不算錯誤——例如純 tool_use 回應時
+//     content 可能只有 tool_use block、沒有 text block，這是正常情況，
+//     不該被 pkg/llm 擋下來。
 func (c *ClaudeCaller) CreateMessage(ctx context.Context, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
 	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
 		Model:     c.model,

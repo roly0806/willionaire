@@ -57,8 +57,8 @@ const (
 	requestTimeout = 10 * time.Second
 
 	// toolNameGetDailyKLine、argStockID 是 GetDailyKLineTool 對外的名稱/參數約定，
-	// 會被 pkg/workflow.BuildInitialPrompt 用來組裝進 prompt 的工具說明裡
-	// （透過 Tool.Name() / Tool.Description()，workflow 本身不需要知道這兩個常數）。
+	// 會被 pkg/workflow.Loop 用來組裝 Claude 原生 tools 參數（透過 Tool.Name()／
+	// Tool.Description()／Tool.InputSchema()，workflow 本身不需要知道這兩個常數）。
 	toolNameGetDailyKLine = "get_daily_kline"
 	argStockID            = "stock_id"
 )

@@ -11,7 +11,7 @@
 - **專案可 build / run / test**：✅（`go build ./...`、`go vet ./...`、`go test ./...` 皆可正常執行，`gofmt -l .` 乾淨）
 - **端到端手動驗證**：✅ 跑過 `go run ./cmd/main.go "分析 2330 最近走勢"`。因為 Claude API Key 尚未備妥（見下方開放問題），最後一步呼叫 Claude 失敗，但驗證了 Auto-Retry（重試 3 次）、錯誤逐層包裝（`llm` → `guardrail` → `workflow` → `main`）、Console + 檔案雙輸出、以及優雅退出（無 panic，`exit status 1`）皆正常運作。
 - **Git 狀態**：Day 2 變更已 commit（`ede7345`）；Day 3 完成的變更與 2026-10-11 的 SDK 換裝已 commit（`1597854`）。2026-10-26 確認 `git status` 乾淨、無未 commit 變更。
-- **2026-10-26 近況**：使用者已自行完成 Stage 3（`STRUCTURED_OUTPUT.md`）學習但忘記同步更新 `docs/WILLY_STUDY_ROADMAP.md`，已補上狀態標記（詳細筆記待補）。同時確認 Stage 1+2（`TOOL_USE.md` / `STOP_REASON_FALLBACK.md`）的架構決策**尚未落地到程式碼**——`pkg/llm.ClaudeCaller.Call` 仍是 `Call(ctx, prompt) (string, error)` 的陽春簽名、`pkg/workflow.Loop` 歷史仍是字串拼接、`pkg/guardrail.Output/Status` 仍是自製 JSON enum，完全沒有用到 SDK 原生 `tool_use`/`stop_reason`。已拍板啟動 Stage 1+2 重構，詳見下方「已確認（2026-10-26）」。**同日稍晚**已完成步驟 1～3（`pkg/llm.CreateMessage` 新增、`workflow.Tool` 補 `InputSchema()`、新增 `ask_user`/`give_up` terminal tools），詳見下方對應的「完成記錄」；`guardrail`/`Loop` 核心邏輯仍是舊版（步驟 4 才會動）。
+- **2026-10-26 近況**：使用者已自行完成 Stage 3（`STRUCTURED_OUTPUT.md`）學習但忘記同步更新 `docs/WILLY_STUDY_ROADMAP.md`，已補上狀態標記（詳細筆記待補）。同時確認 Stage 1+2（`TOOL_USE.md` / `STOP_REASON_FALLBACK.md`）的架構決策**尚未落地到程式碼**——`pkg/llm.ClaudeCaller.Call` 仍是 `Call(ctx, prompt) (string, error)` 的陽春簽名、`pkg/workflow.Loop` 歷史仍是字串拼接、`pkg/guardrail.Output/Status` 仍是自製 JSON enum，完全沒有用到 SDK 原生 `tool_use`/`stop_reason`。已拍板啟動 Stage 1+2 重構，詳見下方「已確認（2026-10-26）」。**同日稍晚**已完成全部 6 個步驟：`pkg/llm.CreateMessage` 新增、`workflow.Tool` 補 `InputSchema()`、新增 `ask_user`/`give_up` terminal tools、**`Loop.Run` 改用原生 `tool_use` + `stop_reason`、整個 `pkg/guardrail` 套件移除**，詳見下方對應的「完成記錄」。Stage 1+2 架構重構至此全部落地，`go build`/`vet`/`test`/`gofmt` 全過。
 
 ---
 
@@ -36,7 +36,7 @@
 
 **已知限制**：`ANTHROPIC_API_KEY` 截至 2026-10-26 仍未取得，本輪重構只能靠 mock/unit test 驗證可行性，不會有真實端到端驗證（跟現有 Stage 0 以來的模式一致）。
 
-**目前進度**：步驟 1～3 已完成（見下方對應的「完成記錄」），步驟 4～6 尚未開始。
+**目前進度**：步驟 1～4 已完成（見下方對應的「完成記錄」）。步驟 4 是規劃中最大的一步，核心架構重構已經落地；步驟 5（補/改單元測試）實質上已經隨著步驟 4 一起做完（詳見下方步驟 4 完成記錄），步驟 6（收尾文件更新）即本次更新。
 
 ### 步驟 1 完成記錄（`pkg/llm`：新增 `CreateMessage`，支援 tools + 歷史陣列）
 
@@ -67,6 +67,38 @@
 - `pkg/workflow/terminal_tools_test.go`：涵蓋兩個工具的 `Name()`/`Description()`（含參數名稱）/`InputSchema()`（`Required`/`Properties` 內容）/`Execute()`（固定格式回傳），以及 `TestTerminalTools_SatisfyToolInterfaceAndRegistry`（確認兩者真的滿足 `workflow.Tool` 介面、能被 `NewLoop` 塞進工具註冊表）。
 - **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`、`gofmt -l .` 全部通過。
 - **尚未接線**：`cmd/main.go` 目前還沒把這兩個新工具加進 `availableTools` 傳給 `NewLoop`——這是刻意的，因為 `Loop.Run` 現在還是靠 `guardrail.ParseWithRetry` 解析自製 JSON 格式，就算把這兩個工具塞進去，模型也不會知道怎麼透過 Claude 原生 `tool_use` 機制呼叫它們（目前的 `BuildInitialPrompt` 也還沒有用到任何工具的 `InputSchema()`）。真正接線留給步驟 4。
+
+### 步驟 4 完成記錄（最大一步：砍掉 `guardrail`，`Loop.Run` 改用原生 `tool_use` + `stop_reason`）
+
+這是 6 個步驟裡規劃中最大的一步，實際落地內容：
+
+- **整個 `pkg/guardrail` 套件已刪除**（`guardrail.go` + `guardrail_test.go`）：`Output`、`Status`（`COMPLETED`/`NEEDS_USER_INPUT`/`UNABLE_TO_SOLVE`/`RUNNING`）、`ToolCall`、`ModelCaller`、`ParseWithRetry` 全部移除，沒有任何程式碼再依賴它。
+- **`pkg/llm/claude.go`**：移除舊版 `Call(ctx, prompt) (string, error)` 方法（連同它的測試），`ClaudeCaller` 現在只剩 `CreateMessage()` 一個對外方法。移除後不再需要 `strings` import。
+- **`pkg/workflow/workflow.go` 全面重寫**：
+  - 新增 `MessageCreator` 介面（`CreateMessage(ctx, messages, tools) (*anthropic.Message, error)`，取代 `guardrail.ModelCaller`，定義在消費端 `pkg/workflow`，跟 `Tool` 介面同一套設計模式）；`pkg/llm.ClaudeCaller` 透過方法簽章自動滿足，不需要互相 import。
+  - 新增 `Status`（`COMPLETED`/`NEEDS_USER_INPUT`/`UNABLE_TO_SOLVE`/**`MAX_STEPS_REACHED`**）與 `Result{Status, Message}`，取代 `guardrail.Output`。差異：`RUNNING` 不再是可能的終態回傳值（它現在是「迴圈繼續跑下一輪」這個自然行為，不需要具名）；新增 `MAX_STEPS_REACHED` 明確表達「跑滿步數上限仍未得到結論」這個終態（舊版是直接回傳最後一次的 `RUNNING Output`，語意含糊）；不再有 `ToolCalls`/`Thought` 獨立欄位——工具呼叫完全在 `Loop.Run` 內部處理完畢，`COMPLETED` 時 `Message` 就是模型的最終文字答案本身。
+  - `Loop.Run(ctx, userQuestion string) (*Result, error)`：維護 `[]anthropic.MessageParam` 歷史陣列（第一則是使用者問題），每輪呼叫 `CreateMessage` 後把回應 append 進歷史（`resp.ToParam()`），依 `resp.StopReason` 做外層 `switch`：
+    - `end_turn` → `StatusCompleted`，`Message` 取自所有 text block 串接。
+    - `tool_use` → 交給 `handleToolUse` 做內層 `switch`（依 `tool_use` block 的 `Name`）：`ask_user`/`give_up` → 立即回傳對應終態；其他已知工具名稱 → 呼叫 `Tool.Execute()`，結果（或錯誤）包成 `tool_result`（`is_error` 視成功/失敗而定）累積成新的一則 `user` 訊息、append 進歷史、`continue` 下一輪；未知工具名稱 → 同樣包成 `is_error=true` 的 `tool_result` 讓模型自己修正（不中止整個 Loop，呼應舊版「不知道的工具名稱不直接 fail」的精神）。
+    - `pause_turn` → 原樣送回繼續（因為 `resp.ToParam()` 已經在外層 append 過，這裡不新增任何內容，直接 `continue` 即可天然符合「assistant 內容原樣送回」的要求）。
+    - `refusal` → 直接回傳 error（不自動重試，呼應 Stage 2 筆記「errors vs stop_reason 完全不同維度」的結論）。
+    - `max_tokens`/`model_context_window_exceeded`/`stop_sequence` → 回傳 error 並註明「`pkg/llm` 尚未實作對應處理」（這些理論上該在 transport 層被攔截自動處理，屬已知、非阻塞的 v1 之後優化項，見 `docs/WILLY_STUDY_ROADMAP.md` Roadmap 開頭的已知缺口）。
+    - 其他未知值 → 回傳 error。
+  - `CreateMessage` 呼叫失敗（硬性 API 錯誤）**刻意不重試**：舊版 `guardrail.ParseWithRetry` 連「caller 回傳 error」都會重試，但依兩層架構分工，transient 錯誤的 backoff 重試應該在 transport 層（`pkg/llm` 底層 `anthropic.NewClient` 已內建自動重試 2 次）處理，`workflow` 收到 error 代表連 SDK 自己的重試都用盡了，直接往外拋即可。
+  - `NewLoop` 現在會**自動**在呼叫端傳入的 `tools` 之外，額外註冊 `AskUserTool`、`GiveUpTool`（不需要呼叫端手動加入）——因為這兩個工具是 `Loop` 自己退場協議的一部分，不是選配的業務工具；若遺漏，`NEEDS_USER_INPUT`/`UNABLE_TO_SOLVE` 這兩個狀態會永遠無法觸發。`ask_user`、`give_up` 視為保留名稱。
+  - 移除 `BuildInitialPrompt`、`outputSchemaInstruction`：工具說明與參數格式交給 Claude 原生 `tools` 參數（`Tool.Description()` + `Tool.InputSchema()`），不再需要手刻一大段 prompt 文字教模型輸出特定 JSON。
+- **`pkg/workflow/terminal_tools.go`**：更新註解，確認步驟 4 完成後 `AskUserTool`/`GiveUpTool` 的 `Execute()` 保證不會被 `Loop` 呼叫到（`handleToolUse` 在查註冊表之前就先攔截這兩個名稱）。
+- **`cmd/main.go`**：改用新版 `Loop.Run(ctx, question)` 簽章（不再需要 `BuildInitialPrompt` 組 prompt），印出 `Result.Status`/`Result.Message`。
+- **測試（步驟 5 的份量實質上在這裡一起完成）**：
+  - `pkg/workflow/workflow_test.go` 全面重寫：`mockCaller` 改實作 `MessageCreator`（回傳預先設定好的 `*anthropic.Message` 序列）；新增測試輔助函式透過 `json.Unmarshal` 建構測試用 `*anthropic.Message`（**關鍵細節**：`ContentBlockUnion.AsText()`/`AsToolUse()` 實際上是從內部欄位重新 `Unmarshal` JSON 原始字串，不是直接讀 struct 欄位，所以測試訊息必須經過 JSON 序列化/反序列化才能讓這些 accessor 正常運作，不能用 Go struct literal 直接組）。涵蓋：`end_turn` 直接完成、`tool_use` 呼叫一般工具後完成、未知工具名稱不中止、工具執行錯誤後改呼叫 `give_up`、`ask_user` 立即退場、`pause_turn` 原樣送回繼續、`refusal` 報錯、`CreateMessage` 錯誤不重試、跑滿 `MaxSteps` 回傳 `MAX_STEPS_REACHED`、`NewLoop` 自動加入 terminal tools 到註冊表與 `toolParams`。
+  - `pkg/llm/claude_test.go`：移除 4 個測試舊版 `Call()` 的案例，保留 `CreateMessage` 與 `NewClaudeCallerFromEnv` 的測試。
+- **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`（44 個測試全過）、`gofmt -l .` 全部通過；另外手動跑 `go run ./cmd/main.go "測試"`（無 `ANTHROPIC_API_KEY`）確認錯誤處理鏈路正常——`llm` → `workflow` → `main` 逐層包裝、優雅退出（`exit status 1`，無 panic），跟 Day3 以來驗證過的行為一致。
+- **已知限制／留給之後的事項**：
+  1. `max_tokens`/`model_context_window_exceeded` 的自動處理（接續生成／壓縮歷史）尚未實作在 `pkg/llm`，目前 `workflow` 層選擇遇到就報錯，不會悄悄把可能截斷的回應當正常結果用。
+  2. `refusal` 目前也是直接報錯，沒有「換個問法重試」或「fallback 模型」的邏輯。
+  3. System Prompt（Stage 2 筆記核心概念 5 提到的輔助機制，用來微調模型整體傾向）這次沒有加入——`pkg/llm.CreateMessage` 維持步驟 1 定案的簽章（不含 `system` 參數），如果之後需要可以再擴充。
+  4. `ANTHROPIC_API_KEY` 仍未取得，這次重構一樣只靠 mock/unit test 驗證可行性，沒有真實端到端驗證。
+  5. Stage 3（Structured Output）怎麼跟這次的 terminal tools／最終報告格式整合，依先前決議刻意排除在本輪範圍外，留到下一輪討論。
 
 ---
 
@@ -237,9 +269,9 @@ Day3 主要實作完成後，使用者做了一次 code review，討論出以下
 - [x]（額外）`guardrail.ToolCall` 補上 `Arguments` 欄位
 - [x]（額外）`cmd/main.go` 改用 CLI 參數接收初始問題
 
-### Day 4 — 多狀態退場機制 + 單元測試 ⬜ 未開始
-- [ ] 實作 `UNABLE_TO_SOLVE` / `NEEDS_USER_INPUT` 的退場邏輯
-- [ ] 補上單元測試（目前整個專案沒有任何 `_test.go` 檔案）
+### Day 4 — 多狀態退場機制 + 單元測試 ✅ 已完成（透過 2026-10-26 Stage 1+2 重構一併達成，架構跟原規劃不同）
+- [x] 實作 `UNABLE_TO_SOLVE` / `NEEDS_USER_INPUT` 的退場邏輯——最終沒有照原規劃在舊版 `guardrail.Status` 架構上補邏輯，而是隨 Stage 1+2 重構整套換掉：改用 `ask_user`/`give_up` terminal tools + `Loop.handleToolUse` 依工具名稱分派（見「已完成（2026-10-26）」步驟 4 完成記錄）。另外新增規劃外的 `StatusMaxStepsReached`，明確表達「跑滿步數上限仍未得到結論」這個退場狀態（舊版是直接回傳最後一次的 `RUNNING Output`）。
+- [x] 補上單元測試——`pkg/guardrail`（已刪除）、`pkg/tools`、`pkg/llm`、`pkg/workflow` 皆有完整測試，`go test ./...` 44 個測試全過。
 
 ---
 
@@ -249,27 +281,26 @@ Day3 主要實作完成後，使用者做了一次 code review，討論出以下
   1. 設定環境變數 `ANTHROPIC_API_KEY`（SDK 會自動讀取，不需要改程式碼）。
   2. 確認 `pkg/llm/claude.go` 裡 `defaultClaudeModel`（目前為 `anthropic.ModelClaudeSonnet4_5_20250929`）在訂閱方案下是否真實可用，不對的話要修正。
   3. 重跑一次 `go run ./cmd/main.go "分析 2330 最近走勢"`，確認能真正拿到模型回應、Guardrail 解析成功、必要時能正確呼叫 FinMind 工具。
-  4. ~~確認 `output_config.format`...~~ 已於 2026-10-11 移除（見上方「已完成（2026-10-11）」），不再適用。這個決定留到 Stage 1（Tool Use）讀完後，再決定要不要用 SDK 原生方式重新引入結構化輸出或改用真正的 tool_use。
+  4. ~~確認 `output_config.format`...~~ 已於 2026-10-11 移除（見上方「已完成（2026-10-11）」），不再適用。2026-10-26 Stage 1+2 重構已改用原生 `tool_use`，這條待辦不再適用。
 - **FinMind token 尚未申請**：目前 `pkg/tools.NewFinMindClient()` 是以不帶 token 的公開端點運作（300 requests/hour）。已預留環境變數 `FINMIND_API_TOKEN`，使用者申請到 token 後只要設定環境變數即可生效（600 requests/hour），不需要改程式碼。
-- `pkg/workflow.Loop.Run` 目前的多輪 prompt 組裝方式是「`initialPrompt` + 所有輪次工具結果的累加字串」，沒有把模型每一輪的 `thought` 也放進歷史紀錄。如果之後發現模型因為看不到自己前幾輪的推理過程而表現不好，可能需要調整（目前先求簡單跑通）。
-- Day 3 完成的變更尚未 commit（見上方「Git 狀態」）。
+- ~~`pkg/workflow.Loop.Run` 目前的多輪 prompt 組裝方式是字串拼接~~ → 2026-10-26 Stage 1+2 重構已改成 `[]anthropic.MessageParam` 陣列，模型每一輪的完整回應（含文字與 tool_use）都會透過 `resp.ToParam()` 存進歷史，不再只存工具執行結果，這條待辦已解決。
+- `max_tokens`/`model_context_window_exceeded` 的自動處理（接續生成／壓縮歷史）、`refusal` 的重試或 fallback 模型邏輯、System Prompt 等，詳見上方步驟 4 完成記錄的「已知限制／留給之後的事項」。
 
 ---
 
 ## 給下一個 Agent 的建議切入點
 
-> **2026-10-26 更新**：Stage 1+2 架構重構已拍板並拆成 6 個小步驟，詳見上方「已確認（2026-10-26：Stage 1+2 架構重構拍板，準備開始落地）」。下面第 2、3 點是舊的開放式建議，已被上方具體步驟取代——**請直接從上方的步驟 1 開始**，不要再卡在等 API Key。
+> **2026-10-26 更新**：Stage 1+2 架構重構（6 個步驟）已**全部完成**，詳見上方「已確認（2026-10-26：Stage 1+2 架構重構拍板，準備開始落地）」與各步驟完成記錄。`pkg/guardrail` 已刪除，`workflow.Loop` 已全面改用 Claude 原生 `tool_use` + `stop_reason`。下面是重構完成後、接下來可以接續的方向。
 
-1. 先讀 `DESIGN.md` 掌握整體架構與原則（Naive-First、Guardrail 優先、Execution Tracing）。
-2. ~~優先處理「尚待確認 / 開放問題」裡的 Claude API Key~~ → 2026-10-26 已確認：`ANTHROPIC_API_KEY` 仍未取得，但已拍板**不等待** Key，Stage 1+2 重構改用 mock/unit test 驗證可行性（跟 Stage 0 以來的模式一致）。等使用者之後拿到 Key，再手動跑一次 `go run ./cmd/main.go "問題"` 驗證真實端到端行為、確認 `defaultClaudeModel` 名稱是否正確。
-3. ~~讀完 `TOOL_USE.md` + `STOP_REASON_FALLBACK.md` 後，進行 Stage 1/2 架構重構~~ → 已讀完並拍板，範圍與步驟拆分見上方「已確認（2026-10-26）」：
-   - `pkg/workflow.Tool` 介面補上 `InputSchema()`，改用 SDK 的 `anthropic.ToolUnionParam` 組 `tools` 請求參數。
-   - `guardrail.Output.Status` 這次**確定**大改/拆掉，改用 SDK 原生的 `Message.StopReason` + terminal tools（`ask_user`/`give_up`）取代。
-   - `pkg/workflow.Loop` 的歷史組裝方式從字串拼接改成 `[]anthropic.MessageParam` 陣列（`assistant(tool_use)` + `user(tool_result)` 成對 append）。
-   - 詳見 `docs/WILLY_STUDY_ROADMAP.md` 的 Stage 1/2 說明與「待釐清／下次可以接續的方向」。
-4. 接著進入 **Day 4（多狀態退場機制 + 補測試）**：
-   - `UNABLE_TO_SOLVE` / `NEEDS_USER_INPUT` 目前在 `pkg/workflow.Loop.Run` 裡只是「遇到就直接回傳」，還沒有比較細緻的處理（例如：對使用者顯示什麼訊息、要不要有重試/降級邏輯）。
-   - `maxSteps` 保險絲觸發時目前只是 log 警告 + 回傳最後一次 `Output`，Day4 可能要決定是否要在這種情況也視為一種特殊的退場狀態並讓上層知道「這是因為跑滿保險絲，不是模型自己判斷完成」。
-   - 專案目前已經有 `_test.go`（Day2 的 `pkg/guardrail`、Day3 新增的 `pkg/tools` / `pkg/llm` / `pkg/workflow`），可以檢查是否有覆蓋率上的明顯缺口再補齊。
-5. Execution Tracing：`guardrail` 本身不 log，**workflow 層用 `pkg/logger`（`slog`）記錄每個 step 的結果**，細節見上方「已完成（Day 3）」與 Day2 的「設計決策記錄」。
+1. 先讀 `DESIGN.md` 掌握整體架構與原則（Naive-First、Guardrail 優先、Execution Tracing）——注意「Guardrail 優先」這個原則現在的落地方式已經不是 `pkg/guardrail` 這個套件，而是 Claude 原生 `tool_use`/`stop_reason` 機制 + terminal tools，概念上仍然成立（強制結構化輸出、明確的退場協議），只是實作手段換了，閱讀 `DESIGN.md` 時留意這個落差。
+2. **Claude API Key 仍未取得**：`ANTHROPIC_API_KEY` 截至 2026-10-26 仍未設定，所有重構都只靠 mock/unit test 驗證可行性。等使用者之後拿到 Key：
+   - 設定環境變數 `ANTHROPIC_API_KEY`。
+   - 確認 `pkg/llm/claude.go` 裡 `defaultClaudeModel`（目前為 `anthropic.ModelClaudeSonnet5`）在訂閱方案下是否真實可用。
+   - 手動跑 `go run ./cmd/main.go "分析 2330 最近走勢"`，驗證真實端到端行為：模型是否真的會呼叫 `get_daily_kline`、`ask_user`、`give_up`；觀察 `Description()` 的觸發條件文字在真實模型面前的效果好不好（Stage 2 筆記核心概念 5 提到的「需要實際測試觀察行為後反覆調整」）。
+3. **Stage 1+2 重構的已知限制**（詳見上方步驟 4 完成記錄）可以挑選接續：
+   - `max_tokens`/`model_context_window_exceeded` 的自動處理（接續生成／壓縮歷史）尚未實作在 `pkg/llm`，對應 Stage 2 筆記「Ensuring complete responses」那節與 Roadmap 開頭列的已知缺口；也對應 `docs/WILLY_STUDY_ROADMAP.md` 的 Stage 4（`TASK_BUDGET.md`）。
+   - `refusal` 目前直接報錯，沒有「換個問法重試」或「fallback 模型」邏輯。
+   - System Prompt（`anthropic.MessageNewParams.System`）目前完全沒用到，若想微調模型整體傾向（例如 Stage 2 筆記核心概念 5 提到的「別太早放棄」），需要擴充 `pkg/llm.CreateMessage` 的簽章。
+4. **Stage 3（Structured Output）跟這次重構的整合**：依先前決議，本輪刻意排除，`docs/WILLY_STUDY_ROADMAP.md` 的 Stage 3 筆記（待補）與這次的 terminal tools／最終報告格式怎麼整合，留到下一輪討論；可以考慮的方向例如：`COMPLETED` 時是否要用 `output_config`/strict tool use 強制最終報告的格式（目前 `Result.Message` 只是自由文字）。
+5. Execution Tracing：`workflow` 層用 `pkg/logger`（`slog`）記錄每個 step 的結果（模型回應的 `stopReason`、工具執行成功/失敗、退場狀態），細節見 `pkg/workflow/workflow.go` 的 `Run`/`handleToolUse`。
 6. 實作完一小段就跑 `go build ./...`、`go vet ./...`、`go test ./...`（必要時 `gofmt -l .`）確認可編譯且測試通過，並更新本檔案的「已完成」與「待辦」區塊。
