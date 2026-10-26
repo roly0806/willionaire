@@ -39,6 +39,14 @@
 // 只會在真正呼叫 Call() 時因為缺少認證資訊收到 Anthropic 回傳的錯誤——這是
 // 刻意的設計，讓 pkg/workflow 可以先串接、編譯、測試（透過 mock），不因為
 // 金鑰未備妥而卡住開發。
+//
+// 2026-10-26 更新（Stage 1+2 架構重構，步驟 1）：新增 CreateMessage()，
+// 支援 tools 參數與多輪訊息歷史（[]anthropic.MessageParam），並回傳完整的
+// *anthropic.Message（含 StopReason），取代舊版 Call() 只能單輪純文字進出的
+// 限制。這是刻意拆小的第一步：只新增方法，不動舊版 Call()，讓
+// guardrail.ModelCaller / workflow.Loop 在這一步結束時仍維持原樣、整個專案
+// 仍可正常 build/vet/test。等 workflow.Loop 改用 CreateMessage() 之後（見
+// PROGRESS.md「已確認（2026-10-26）」步驟 4），舊版 Call() 才會被移除。
 package llm
 
 import (
@@ -116,4 +124,32 @@ func (c *ClaudeCaller) Call(ctx context.Context, prompt string) (string, error) 
 	}
 
 	return text.String(), nil
+}
+
+// CreateMessage 是支援原生 tool_use 的呼叫方法（Stage 1+2 架構重構新增，見上方套件說明）。
+//
+// 跟上面 Call（Stage 0 等級）的差異：
+//   - messages：完整的多輪對話歷史，由呼叫端（workflow.Loop）自己維護與累加
+//     （例如每輪工具呼叫往陣列多塞 assistant(tool_use) + user(tool_result) 一組），
+//     CreateMessage 本身不做任何歷史管理，純粹把傳入的陣列原封不動送給 API。
+//   - tools：這次請求要帶的工具定義，讓 Claude 可能回傳 stop_reason=tool_use
+//     搭配 tool_use content block；若不需要工具（例如之後要做的 Stage 3 情境），
+//     傳 nil 或空 slice 即可，SDK 會省略 tools 欄位。
+//   - 回傳值：完整的 *anthropic.Message，刻意不在這裡抽出文字或判斷 stop_reason——
+//     那是呼叫端的責任（呼應 docs/WILLY_STUDY_ROADMAP.md Stage 2 筆記「兩層架構
+//     分工」：pkg/llm 只處理 transport 層，不認識任何工具、也不做業務判斷）。
+//     正因如此，「回應內容是空的」在這裡不算錯誤（不像 Call 那樣會回報錯誤）——
+//     例如純 tool_use 回應時 content 可能只有 tool_use block、沒有 text block，
+//     這是正常情況，不該被 pkg/llm 擋下來。
+func (c *ClaudeCaller) CreateMessage(ctx context.Context, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
+	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
+		Model:     c.model,
+		MaxTokens: c.maxTokens,
+		Messages:  messages,
+		Tools:     tools,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("llm: 呼叫 Claude API 失敗: %w", err)
+	}
+	return resp, nil
 }

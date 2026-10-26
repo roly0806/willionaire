@@ -10,7 +10,42 @@
 - **對照 `DESIGN.md` Roadmap 進度**：Day 1、Day 2、Day 3 ✅ 完成 ／ Day 4 ⬜ 尚未開始
 - **專案可 build / run / test**：✅（`go build ./...`、`go vet ./...`、`go test ./...` 皆可正常執行，`gofmt -l .` 乾淨）
 - **端到端手動驗證**：✅ 跑過 `go run ./cmd/main.go "分析 2330 最近走勢"`。因為 Claude API Key 尚未備妥（見下方開放問題），最後一步呼叫 Claude 失敗，但驗證了 Auto-Retry（重試 3 次）、錯誤逐層包裝（`llm` → `guardrail` → `workflow` → `main`）、Console + 檔案雙輸出、以及優雅退出（無 panic，`exit status 1`）皆正常運作。
-- **Git 狀態**：Day 2 的變更已 commit（`ede7345`）。Day 3 完成的變更、以及 2026-10-11 的 SDK 換裝尚未 commit。
+- **Git 狀態**：Day 2 變更已 commit（`ede7345`）；Day 3 完成的變更與 2026-10-11 的 SDK 換裝已 commit（`1597854`）。2026-10-26 確認 `git status` 乾淨、無未 commit 變更。
+- **2026-10-26 近況**：使用者已自行完成 Stage 3（`STRUCTURED_OUTPUT.md`）學習但忘記同步更新 `docs/WILLY_STUDY_ROADMAP.md`，已補上狀態標記（詳細筆記待補）。同時確認 Stage 1+2（`TOOL_USE.md` / `STOP_REASON_FALLBACK.md`）的架構決策**尚未落地到程式碼**——`pkg/llm.ClaudeCaller.Call` 仍是 `Call(ctx, prompt) (string, error)` 的陽春簽名、`pkg/workflow.Loop` 歷史仍是字串拼接、`pkg/guardrail.Output/Status` 仍是自製 JSON enum，完全沒有用到 SDK 原生 `tool_use`/`stop_reason`。已拍板啟動 Stage 1+2 重構，詳見下方「已確認（2026-10-26）」。
+
+---
+
+## 已確認（2026-10-26：Stage 1+2 架構重構拍板，準備開始落地）
+
+背景：使用者已經學完 Stage 1（`TOOL_USE.md`）、Stage 2（`STOP_REASON_FALLBACK.md`）、Stage 3（`STRUCTURED_OUTPUT.md`），但程式碼仍停留在 Stage 0 等級（純文字 prompt 進出、自製 JSON Status 列舉、字串拼接歷史）。討論後拍板以下決策：
+
+1. **`guardrail.Output`/`Status` 範圍**：大改/拆掉，改用 SDK 原生 `stop_reason` + terminal tools（`ask_user`/`give_up`）取代（對應 `docs/WILLY_STUDY_ROADMAP.md` Stage 2 筆記核心概念 3、4 的結論：不維護兩套平行狀態系統）。
+2. **Stage 3 整合範圍**：本輪**排除**，只做 Stage 1+2（原生 `tool_use` + `stop_reason` 退場），Stage 3 的 Structured Output 想法怎麼跟最終報告格式整合，留到下一輪再討論。
+3. **執行方式**：拆成小步驟，每步做完都跑 `go build`/`go vet`/`go test`（必要時 `gofmt -l .`），並讓使用者 review 過再進下一步。
+
+**已確認 SDK 無前置障礙**：已安裝的 `github.com/anthropics/anthropic-sdk-go v1.80.0` 完整支援所需能力（`anthropic.NewToolUseBlock` / `anthropic.NewToolResultBlock(toolUseID, content, isError)`、`anthropic.StopReason` 列舉剛好對應 Stage 2 筆記表格七個值、`anthropic.ToolParam{InputSchema, Name}` + `MessageNewParams.Tools []ToolUnionParam`），不需要升級或額外調研。
+
+**規劃的 6 個步驟**（詳見 `docs/WILLY_STUDY_ROADMAP.md` 「待釐清／下次可以接續的方向」）：
+
+1. `pkg/llm`：改 `ClaudeCaller.Call` 簽名，支援 `tools` 參數 + `[]anthropic.MessageParam` 歷史，回傳完整 `*anthropic.Message`（含 `StopReason`）。只動 `pkg/llm` 自己與其測試。
+2. `pkg/workflow.Tool`：補上 `InputSchema()`，`GetDailyKLineTool` 補實作。
+3. 新增 2 個 terminal tools：`ask_user` / `give_up`。
+4. 砍掉 `guardrail.Output`/`Status`/`ParseWithRetry`，`workflow.Loop.Run` 改成維護 `[]anthropic.MessageParam` 歷史、依 `stop_reason` 巢狀 switch-case 分派，`end_turn` 天然代表 `COMPLETED`。
+5. 補/改單元測試（`pkg/guardrail` 測試可能大幅縮水或刪除，`pkg/workflow` 改用 mock 的 `*anthropic.Message`）。
+6. 收尾：全專案 `go build`/`go vet`/`go test`/`gofmt -l .`，更新本檔案「已完成」區塊。
+
+**已知限制**：`ANTHROPIC_API_KEY` 截至 2026-10-26 仍未取得，本輪重構只能靠 mock/unit test 驗證可行性，不會有真實端到端驗證（跟現有 Stage 0 以來的模式一致）。
+
+**目前進度**：步驟 1 已完成（見下方「步驟 1 完成記錄」），步驟 2～6 尚未開始。
+
+### 步驟 1 完成記錄（`pkg/llm`：新增 `CreateMessage`，支援 tools + 歷史陣列）
+
+- `pkg/llm/claude.go`：新增 `ClaudeCaller.CreateMessage(ctx, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error)`。
+  - 跟舊版 `Call(ctx, prompt) (string, error)` 的差異：`messages` 是完整多輪歷史（呼叫端自己維護累加，`CreateMessage` 不做任何歷史管理）；`tools` 是這次請求要帶的工具定義；回傳值是**完整的 `*anthropic.Message`**（不抽文字、不判斷 `stop_reason`），把判斷邏輯留給呼叫端，呼應 Stage 2 筆記的「兩層架構分工」。
+  - 刻意**不**把「content 為空」視為錯誤（跟舊版 `Call` 不同）——純 `tool_use` 回應本來就可能沒有 text block，這是合法情境，不該被 `pkg/llm` 擋下來。
+  - **刻意保留舊版 `Call()` 不動**：`guardrail.ModelCaller` 介面與 `workflow.Loop` 目前還是用 `Call()`，這一步只是「新增能力」，不是「替換」，所以全專案在這一步結束時仍可正常 `build`/`vet`/`test`，`cmd/main.go` 不受影響。等步驟 4（`workflow.Loop` 改用 `CreateMessage`、砍掉 `guardrail`）完成後，`Call()` 才會被移除。
+- `pkg/llm/claude_test.go`：新增 3 個測試，用 `httptest.Server` 驗證：(1) 多輪歷史 + tools 定義確實原封不動送進請求、回應的 `StopReason`/`Content`（含 `tool_use` block）原樣保留不被抽成字串；(2) `content` 為空陣列時不報錯（跟舊版 `Call` 行為刻意不同）；(3) API 回傳非 2xx 時錯誤訊息包含 Anthropic 原始錯誤文字。
+- **驗證**：`go build ./...`、`go vet ./...`、`go test ./...`、`gofmt -l .` 全部通過（包含新測試 3 個全過）。
 
 ---
 
@@ -202,11 +237,13 @@ Day3 主要實作完成後，使用者做了一次 code review，討論出以下
 
 ## 給下一個 Agent 的建議切入點
 
+> **2026-10-26 更新**：Stage 1+2 架構重構已拍板並拆成 6 個小步驟，詳見上方「已確認（2026-10-26：Stage 1+2 架構重構拍板，準備開始落地）」。下面第 2、3 點是舊的開放式建議，已被上方具體步驟取代——**請直接從上方的步驟 1 開始**，不要再卡在等 API Key。
+
 1. 先讀 `DESIGN.md` 掌握整體架構與原則（Naive-First、Guardrail 優先、Execution Tracing）。
-2. **優先處理「尚待確認 / 開放問題」裡的 Claude API Key**：這是目前唯一擋住「真實端到端跑通」的因素。有 Key 之後，先手動跑一次 `go run ./cmd/main.go "問題"`，確認模型回應、`defaultClaudeModel` 名稱是否正確、FinMind 工具呼叫是否正常，再往下開發（`pkg/llm` 已於 2026-10-11 換成官方 SDK，`output_config` 已移除，見上方「已完成（2026-10-11）」）。
-3. **讀完 `TOOL_USE.md` + `STOP_REASON_FALLBACK.md` 後，進行 Stage 1/2 架構重構**：這兩份文件互相耦合（真正的 `tool_use`/`tool_result` 機制 + `stop_reason` 退場判斷是同一個架構決策的兩面），建議一次讀完、一次重構，範圍包含：
+2. ~~優先處理「尚待確認 / 開放問題」裡的 Claude API Key~~ → 2026-10-26 已確認：`ANTHROPIC_API_KEY` 仍未取得，但已拍板**不等待** Key，Stage 1+2 重構改用 mock/unit test 驗證可行性（跟 Stage 0 以來的模式一致）。等使用者之後拿到 Key，再手動跑一次 `go run ./cmd/main.go "問題"` 驗證真實端到端行為、確認 `defaultClaudeModel` 名稱是否正確。
+3. ~~讀完 `TOOL_USE.md` + `STOP_REASON_FALLBACK.md` 後，進行 Stage 1/2 架構重構~~ → 已讀完並拍板，範圍與步驟拆分見上方「已確認（2026-10-26）」：
    - `pkg/workflow.Tool` 介面補上 `InputSchema()`，改用 SDK 的 `anthropic.ToolUnionParam` 組 `tools` 請求參數。
-   - `guardrail.Output.Status` 可能被 SDK 原生的 `Message.StopReason` 取代或並存，需要重新設計退場判斷邏輯。
+   - `guardrail.Output.Status` 這次**確定**大改/拆掉，改用 SDK 原生的 `Message.StopReason` + terminal tools（`ask_user`/`give_up`）取代。
    - `pkg/workflow.Loop` 的歷史組裝方式從字串拼接改成 `[]anthropic.MessageParam` 陣列（`assistant(tool_use)` + `user(tool_result)` 成對 append）。
    - 詳見 `docs/WILLY_STUDY_ROADMAP.md` 的 Stage 1/2 說明與「待釐清／下次可以接續的方向」。
 4. 接著進入 **Day 4（多狀態退場機制 + 補測試）**：
