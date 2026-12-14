@@ -26,7 +26,7 @@
 - `README.md` 補上快速開始與環境變數說明。
 
 **參數**
-- `pkg/llm` `defaultMaxTokens` 1024 → **4096**（只是上限，只按實際輸出計費）。原因：繁中分析報告容易超過 1024，而 `workflow` 遇到 `stop_reason=max_tokens` 會直接報錯。`defaultRequestTimeout` 仍是 60 秒，最壞情況（4096 滿輸出）可能接近，**若實測遇到 timeout 再調高（例如 120 秒）**。`maxSteps` 維持 5。
+- `pkg/llm` `defaultMaxTokens` 1024 → **4096**（只是上限，只按實際輸出計費）。原因：繁中分析報告容易超過 1024，而 `workflow` 遇到 `stop_reason=max_tokens` 會直接報錯。`defaultRequestTimeout` 原為 60 秒，最壞情況（4096 滿輸出約 50~80 秒）偏緊，**已於同日（2026-12-14）、首次真實測試前預先調高為 120 秒**（SDK 預設會重試 2 次，最壞情況總等待時間約 3 × 120 秒）。`maxSteps` 維持 5。
 
 **System Prompt**
 - 內容放在 `cmd/prompts/system.md`，由 `cmd/main.go` 用 `//go:embed` 嵌入並設定 `loop.SystemPrompt`。**放在 `cmd/` 而非 `pkg/workflow` 或 `pkg/prompts` 的理由**（`main.go` 的 `systemPrompt` 變數上方也有註解）：prompt 含台股與 `get_daily_kline` 等領域專屬內容，放進 `pkg/workflow` 會破壞「workflow 與領域/工具無關」的邊界；目前只有一份 prompt、一個使用者，不值得開 `pkg/prompts`（出現第二份以上且多處共用時再抽出）。

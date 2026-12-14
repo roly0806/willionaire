@@ -74,9 +74,10 @@ const (
 	// 1024 對繁體中文的分析報告太短，容易觸發 stop_reason=max_tokens，而目前
 	// workflow 遇到該狀態會直接報錯，因此提高到 4096。
 	defaultMaxTokens = 4096
-	// defaultRequestTimeout：4096 tokens 輸出滿的最壞情況可能接近 60 秒，
-	// 若實測遇到 timeout 再調高（例如 120 秒）。
-	defaultRequestTimeout = 60 * time.Second
+	// defaultRequestTimeout 是單次 HTTP 請求的逾時時間（SDK 重試時每次嘗試各自計時）。
+	// 4096 tokens 滿輸出約需 50~80 秒（繁中 token 數偏多），60 秒偏緊，因此設為
+	// 120 秒；一般報告（1000~2000 tokens）通常 20~40 秒就完成，不會碰到上限。
+	defaultRequestTimeout = 120 * time.Second
 )
 
 // ClaudeCaller 是 pkg/workflow.MessageCreator 的 Anthropic Claude 實作。
