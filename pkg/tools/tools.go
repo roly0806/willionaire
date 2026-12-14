@@ -56,6 +56,11 @@ const (
 
 	requestTimeout = 10 * time.Second
 
+	// sharesPerLot 是台股 1 張 = 1000 股。FinMind 的 Trading_Volume 單位是「股」
+	// （2026-12-14 實測：Trading_money ÷ Trading_Volume ≈ 當日股價，故為股數），
+	// 但台股慣用「張」，因此在輸出給模型前統一換算成張。
+	sharesPerLot = 1000
+
 	// toolNameGetDailyKLine、argStockID 是 GetDailyKLineTool 對外的名稱/參數約定，
 	// 會被 pkg/workflow.Loop 用來組裝 Claude 原生 tools 參數（透過 Tool.Name()／
 	// Tool.Description()／Tool.InputSchema()，workflow 本身不需要知道這兩個常數）。
@@ -168,13 +173,23 @@ func FormatKLinesForPrompt(klines []DailyKLine) string {
 		return "（查無資料）"
 	}
 
+	// 欄位標題明確標示單位：價格為「元」、成交量為「張」。
+	// 2026-12-14 真實測試發現：標題只寫「成交量」時，模型會自己猜單位，
+	// 同樣的資料有時換算成「萬張」、有時直接寫「萬股」，前後不一致。
+	// 單位統一在這裡（資料層）決定，模型只需照標題引用，不需要自己換算。
 	var sb strings.Builder
-	sb.WriteString("日期,股票代號,開盤,最高,最低,收盤,成交量\n")
+	sb.WriteString("日期,股票代號,開盤(元),最高(元),最低(元),收盤(元),成交量(張)\n")
 	for _, k := range klines {
 		fmt.Fprintf(&sb, "%s,%s,%.2f,%.2f,%.2f,%.2f,%d\n",
-			k.Date, k.StockID, k.Open, k.Max, k.Min, k.Close, k.TradingVolume)
+			k.Date, k.StockID, k.Open, k.Max, k.Min, k.Close, sharesToLots(k.TradingVolume))
 	}
 	return sb.String()
+}
+
+// sharesToLots 把成交股數換算成張數（1 張 = 1000 股），四捨五入到整數張。
+// 零股造成的 <0.5 張誤差對走勢分析無實質影響，換算後數字也比較短、省 token。
+func sharesToLots(shares int64) int64 {
+	return (shares + sharesPerLot/2) / sharesPerLot
 }
 
 // klineFetcher 抽象化「取得股票日 K 線」的能力，只在 pkg/tools 內部使用，
@@ -205,7 +220,7 @@ func (t *GetDailyKLineTool) Name() string {
 // 參數格式是什麼）。
 func (t *GetDailyKLineTool) Description() string {
 	return fmt.Sprintf(
-		"- %s：查詢指定台股股票代號最近 %d 個交易日的日 K 線資料（開/高/低/收/量）。\n  參數：{\"%s\": \"股票代號，例如 2330\"}",
+		"- %s：查詢指定台股股票代號最近 %d 個交易日的日 K 線資料（開/高/低/收價，單位：元；成交量，單位：張）。\n  參數：{\"%s\": \"股票代號，例如 2330\"}",
 		toolNameGetDailyKLine, DefaultDailyKLineCount, argStockID,
 	)
 }

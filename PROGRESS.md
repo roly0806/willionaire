@@ -15,6 +15,21 @@
 
 ---
 
+## 已完成（2026-12-14：首次真實端到端測試 + 成交量單位修正）
+
+**首次真實測試結果**：`claude-sonnet-5` 可用；用 `go run ./cmd/main.go "分析 <代號> <名稱> 最近走勢"` 跑過 2330、3037、2383，三次皆 `COMPLETED`、2 輪完成（第 1 輪 `tool_use` 呼叫 `get_daily_kline`，第 2 輪 `end_turn` 產出報告）、總耗時約 32 秒（第 2 輪生成約 22~24 秒，遠低於 timeout）。沒有被 `max_tokens` 截斷，`ask_user`/`give_up`/`refusal` 路徑**尚未**在真實環境觸發過。報告輸出另存於 `logs/report-*.txt`（`logs/` 已被 `.gitignore` 排除；`main.go` 本身只用 `fmt` 印出，不會存檔）。
+
+**發現的問題與處理**
+1. **成交量單位不一致**：原本 `FormatKLinesForPrompt` 的標題只寫「成交量」、值為 FinMind 原始 `Trading_Volume`。實測（2383，`Trading_money ÷ Trading_Volume ≈ 當日股價`）確認 FinMind 的單位是**股**；但模型各自猜單位——2330 報告寫「萬張」（自行 ÷1000），3037、2383 寫「萬股」。**修正**：`pkg/tools` 在輸出前統一換算成**張**（`sharesToLots`，÷1000 四捨五入到整數張），標題改為 `開盤(元),最高(元),最低(元),收盤(元),成交量(張)`；`Description()` 也標明單位。
+2. **模型文字矛盾**：2383 報告出現「12/04 的 4815 元高點」與「12/04 高點 4470 元」並列（4470 其實是收盤價）。**處理**：`cmd/prompts/system.md` 新增兩條規則——數字單位以工具標題為準、不自行換算；最高/最低/收盤價必須明確標示、不可混用。這只是 prompt 層的緩解，**修改後尚未用真實 API 重測**。
+3. 偶發中英混雜（「based於」）：未處理，觀察即可。
+
+**測試**：`pkg/tools` 新增 `TestFormatKLinesForPrompt_HeaderHasUnits`、`TestFormatKLinesForPrompt_VolumeConvertedToLots`（用 2383 的真實值 2,857,499 股 → 2857 張）、`TestSharesToLots`、`TestGetDailyKLineTool_Description_MentionsUnits`。`go build`/`go vet`/`go test`/`gofmt -l .` 全過。
+
+**尚未做／可後續**：workflow 的 log 尚未記錄工具參數（例如 `stock_id`）與 `resp.Usage`（token 用量）；報告數字尚未逐筆與 FinMind 原始資料全面核對（僅 2383 的成交量與部分價位抽查過）。
+
+---
+
 ## 已完成（2026-12-14：真實 API 測試前的準備——`.env` 載入、max_tokens、system prompt）
 
 背景：使用者即將申請 `ANTHROPIC_API_KEY` 做第一次真實端到端測試，先把測試前該備妥的東西做完。**此時 key 仍未取得，本次一樣只靠 unit test 驗證**（另外用假 key 手動驗證過 `.env` 確實有被載入：請求實際送到 Anthropic 並收到 401，而非「缺少認證」）。

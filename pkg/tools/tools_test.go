@@ -178,6 +178,57 @@ func TestFormatKLinesForPrompt_ContainsAllRows(t *testing.T) {
 	}
 }
 
+func TestFormatKLinesForPrompt_HeaderHasUnits(t *testing.T) {
+	got := FormatKLinesForPrompt([]DailyKLine{{Date: "2024-01-01", StockID: "2330"}})
+	header := strings.SplitN(got, "\n", 2)[0]
+	for _, want := range []string{"開盤(元)", "最高(元)", "最低(元)", "收盤(元)", "成交量(張)"} {
+		if !strings.Contains(header, want) {
+			t.Errorf("預期標題包含 %q，實際為 %q", want, header)
+		}
+	}
+}
+
+func TestFormatKLinesForPrompt_VolumeConvertedToLots(t *testing.T) {
+	// 取自 2026-12-11 2383 的真實資料：2,857,499 股 → 2857 張。
+	klines := []DailyKLine{
+		{Date: "2026-12-11", StockID: "2383", Open: 3650, Max: 3710, Min: 3575, Close: 3590, TradingVolume: 2857499},
+	}
+	got := FormatKLinesForPrompt(klines)
+	if !strings.Contains(got, "2026-12-11,2383,3650.00,3710.00,3575.00,3590.00,2857\n") {
+		t.Errorf("預期成交量換算成 2857 張，實際為 %q", got)
+	}
+	if strings.Contains(got, "2857499") {
+		t.Errorf("輸出不應再出現原始股數 2857499，實際為 %q", got)
+	}
+}
+
+func TestSharesToLots(t *testing.T) {
+	cases := []struct {
+		shares int64
+		want   int64
+	}{
+		{0, 0},
+		{499, 0},  // 不足半張，捨去
+		{500, 1},  // 半張，進位
+		{1000, 1}, // 剛好 1 張
+		{1499, 1},
+		{1500, 2},
+		{10150101, 10150},
+	}
+	for _, c := range cases {
+		if got := sharesToLots(c.shares); got != c.want {
+			t.Errorf("sharesToLots(%d) = %d，預期 %d", c.shares, got, c.want)
+		}
+	}
+}
+
+func TestGetDailyKLineTool_Description_MentionsUnits(t *testing.T) {
+	desc := (&GetDailyKLineTool{fetcher: &mockKLineFetcher{}}).Description()
+	if !strings.Contains(desc, "張") || !strings.Contains(desc, "元") {
+		t.Errorf("預期 Description 標明單位（元／張），實際為 %q", desc)
+	}
+}
+
 // mockKLineFetcher 是測試用的 klineFetcher 實作，不打真實網路。
 type mockKLineFetcher struct {
 	calls      []string
