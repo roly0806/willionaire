@@ -293,6 +293,9 @@ func TestGetDailyKLineTool_Execute_Success(t *testing.T) {
 	if !strings.Contains(result, "2330") || !strings.Contains(result, "2024-01-01") {
 		t.Errorf("預期結果包含股票代號與日期，實際為 %q", result)
 	}
+	if !strings.Contains(result, "【摘要】") {
+		t.Errorf("預期結果包含程式計算的摘要，實際為 %q", result)
+	}
 	if len(fetcher.calls) != 1 || fetcher.calls[0] != "2330" {
 		t.Errorf("預期 fetcher 被呼叫 1 次（stock_id=2330），實際為 %v", fetcher.calls)
 	}

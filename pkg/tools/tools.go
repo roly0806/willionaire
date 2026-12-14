@@ -220,7 +220,7 @@ func (t *GetDailyKLineTool) Name() string {
 // 參數格式是什麼）。
 func (t *GetDailyKLineTool) Description() string {
 	return fmt.Sprintf(
-		"- %s：查詢指定台股股票代號最近 %d 個交易日的日 K 線資料（開/高/低/收價，單位：元；成交量，單位：張）。\n  參數：{\"%s\": \"股票代號，例如 2330\"}",
+		"- %s：查詢指定台股股票代號最近 %d 個交易日的日 K 線資料（開/高/低/收價，單位：元；成交量，單位：張），並附上由程式計算的【摘要】（區間高低價與日期、漲跌幅、均量、連續天數、跳空缺口）。\n  參數：{\"%s\": \"股票代號，例如 2330\"}",
 		toolNameGetDailyKLine, DefaultDailyKLineCount, argStockID,
 	)
 }
@@ -254,5 +254,5 @@ func (t *GetDailyKLineTool) Execute(ctx context.Context, arguments map[string]st
 		return "", fmt.Errorf("tools: 呼叫 %s 失敗: %w", toolNameGetDailyKLine, err)
 	}
 
-	return FormatKLinesForPrompt(klines), nil
+	return FormatKLineReport(klines), nil
 }
