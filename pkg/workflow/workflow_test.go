@@ -18,13 +18,15 @@ import (
 type mockCaller struct {
 	responses   []*anthropic.Message
 	calls       int
+	gotSystem   []string
 	gotMessages [][]anthropic.MessageParam
 	gotTools    [][]anthropic.ToolUnionParam
 }
 
-func (m *mockCaller) CreateMessage(_ context.Context, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
+func (m *mockCaller) CreateMessage(_ context.Context, system string, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
 	idx := m.calls
 	m.calls++
+	m.gotSystem = append(m.gotSystem, system)
 	m.gotMessages = append(m.gotMessages, messages)
 	m.gotTools = append(m.gotTools, tools)
 	if idx >= len(m.responses) {
@@ -160,6 +162,41 @@ func TestLoop_Run_CompletesOnFirstStep(t *testing.T) {
 	}
 	if len(caller.gotMessages[0]) != 1 {
 		t.Errorf("預期第一次呼叫只帶 1 則訊息（使用者問題），實際為 %d 則", len(caller.gotMessages[0]))
+	}
+}
+
+func TestLoop_Run_PassesSystemPromptOnEveryStep(t *testing.T) {
+	caller := &mockCaller{responses: []*anthropic.Message{
+		toolUseMessage(t, "toolu_1", "get_daily_kline", map[string]string{"stock_id": "2330"}),
+		endTurnMessage(t, "分析完成"),
+	}}
+	tool := &mockTool{name: "get_daily_kline", description: "查詢日 K", returnValue: "K 線資料"}
+
+	loop := NewLoop(caller, []Tool{tool}, silentLogger())
+	loop.SystemPrompt = "你是測試用的系統提示"
+
+	if _, err := loop.Run(context.Background(), "分析 2330"); err != nil {
+		t.Fatalf("預期成功，卻回傳錯誤: %v", err)
+	}
+	if len(caller.gotSystem) != 2 {
+		t.Fatalf("預期模型被呼叫 2 次，實際 %d 次", len(caller.gotSystem))
+	}
+	for i, got := range caller.gotSystem {
+		if got != "你是測試用的系統提示" {
+			t.Errorf("預期第 %d 輪帶有 SystemPrompt，實際為 %q", i+1, got)
+		}
+	}
+}
+
+func TestLoop_Run_DefaultSystemPromptIsEmpty(t *testing.T) {
+	caller := &mockCaller{responses: []*anthropic.Message{endTurnMessage(t, "ok")}}
+
+	loop := NewLoop(caller, nil, silentLogger())
+	if _, err := loop.Run(context.Background(), "hi"); err != nil {
+		t.Fatalf("預期成功，卻回傳錯誤: %v", err)
+	}
+	if caller.gotSystem[0] != "" {
+		t.Errorf("預期未設定時 system 為空字串，實際為 %q", caller.gotSystem[0])
 	}
 }
 

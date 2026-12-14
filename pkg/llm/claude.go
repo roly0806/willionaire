@@ -70,7 +70,12 @@ const (
 	// 訂閱後請確認並視需要調整。
 	defaultClaudeModel = anthropic.ModelClaudeSonnet5
 
-	defaultMaxTokens      = 1024
+	// defaultMaxTokens 是單次回應的輸出上限（只是上限，只按實際輸出計費）。
+	// 1024 對繁體中文的分析報告太短，容易觸發 stop_reason=max_tokens，而目前
+	// workflow 遇到該狀態會直接報錯，因此提高到 4096。
+	defaultMaxTokens = 4096
+	// defaultRequestTimeout：4096 tokens 輸出滿的最壞情況可能接近 60 秒，
+	// 若實測遇到 timeout 再調高（例如 120 秒）。
 	defaultRequestTimeout = 60 * time.Second
 )
 
@@ -102,6 +107,8 @@ func NewClaudeCallerFromEnv() *ClaudeCaller {
 // 也是 ClaudeCaller 目前唯一的對外方法（舊版 Call() 已於步驟 4 移除）。
 //
 // 設計要點：
+//   - system：system prompt 文字；空字串代表不帶 system 欄位。內容由呼叫端決定
+//     （pkg/llm 不認識任何領域知識），這裡只負責原樣放進請求的 system 參數。
 //   - messages：完整的多輪對話歷史，由呼叫端（workflow.Loop）自己維護與累加
 //     （例如每輪工具呼叫往陣列多塞 assistant(tool_use) + user(tool_result) 一組），
 //     CreateMessage 本身不做任何歷史管理，純粹把傳入的陣列原封不動送給 API。
@@ -114,13 +121,18 @@ func NewClaudeCallerFromEnv() *ClaudeCaller {
 //     正因如此，「回應內容是空的」在這裡不算錯誤——例如純 tool_use 回應時
 //     content 可能只有 tool_use block、沒有 text block，這是正常情況，
 //     不該被 pkg/llm 擋下來。
-func (c *ClaudeCaller) CreateMessage(ctx context.Context, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
-	resp, err := c.client.Messages.New(ctx, anthropic.MessageNewParams{
+func (c *ClaudeCaller) CreateMessage(ctx context.Context, system string, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error) {
+	params := anthropic.MessageNewParams{
 		Model:     c.model,
 		MaxTokens: c.maxTokens,
 		Messages:  messages,
 		Tools:     tools,
-	})
+	}
+	if system != "" {
+		params.System = []anthropic.TextBlockParam{{Text: system}}
+	}
+
+	resp, err := c.client.Messages.New(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("llm: 呼叫 Claude API 失敗: %w", err)
 	}

@@ -53,7 +53,7 @@ func TestClaudeCaller_CreateMessage_SendsHistoryAndTools(t *testing.T) {
 		anthropic.ToolUnionParamOfTool(anthropic.ToolInputSchemaParam{}, "get_daily_kline"),
 	}
 
-	msg, err := c.CreateMessage(context.Background(), messages, tools)
+	msg, err := c.CreateMessage(context.Background(), "你是測試助理", messages, tools)
 	if err != nil {
 		t.Fatalf("預期成功，卻回傳錯誤: %v", err)
 	}
@@ -64,6 +64,9 @@ func TestClaudeCaller_CreateMessage_SendsHistoryAndTools(t *testing.T) {
 	}
 	if len(gotBody.Tools) != 1 {
 		t.Fatalf("預期請求帶有 1 個工具定義，實際為 %d 個", len(gotBody.Tools))
+	}
+	if len(gotBody.System) != 1 || gotBody.System[0].Text != "你是測試助理" {
+		t.Fatalf("預期請求帶有 system prompt「你是測試助理」，實際為 %+v", gotBody.System)
 	}
 
 	// 驗證回傳的是完整 *anthropic.Message，StopReason 跟 Content 都原樣保留，
@@ -77,6 +80,33 @@ func TestClaudeCaller_CreateMessage_SendsHistoryAndTools(t *testing.T) {
 	toolUse := msg.Content[0].AsToolUse()
 	if toolUse.Name != "get_daily_kline" {
 		t.Errorf("預期 tool_use block 的 Name 為 get_daily_kline，實際為 %q", toolUse.Name)
+	}
+}
+
+func TestClaudeCaller_CreateMessage_EmptySystemOmitsSystemField(t *testing.T) {
+	var gotBody anthropic.MessageNewParams
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-test",
+			"content": [{"type": "text", "text": "ok"}],
+			"stop_reason": "end_turn",
+			"usage": {"input_tokens": 1, "output_tokens": 1}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := newTestCaller(srv.URL)
+	if _, err := c.CreateMessage(context.Background(), "", []anthropic.MessageParam{
+		anthropic.NewUserMessage(anthropic.NewTextBlock("prompt")),
+	}, nil); err != nil {
+		t.Fatalf("預期成功，卻回傳錯誤: %v", err)
+	}
+	if len(gotBody.System) != 0 {
+		t.Errorf("預期 system 為空字串時請求不帶 system 欄位，實際為 %+v", gotBody.System)
 	}
 }
 
@@ -97,7 +127,7 @@ func TestClaudeCaller_CreateMessage_EmptyContentIsNotError(t *testing.T) {
 
 	c := newTestCaller(srv.URL)
 
-	msg, err := c.CreateMessage(context.Background(), []anthropic.MessageParam{
+	msg, err := c.CreateMessage(context.Background(), "", []anthropic.MessageParam{
 		anthropic.NewUserMessage(anthropic.NewTextBlock("prompt")),
 	}, nil)
 	if err != nil {
@@ -118,7 +148,7 @@ func TestClaudeCaller_CreateMessage_APIError(t *testing.T) {
 
 	c := newTestCaller(srv.URL)
 
-	_, err := c.CreateMessage(context.Background(), []anthropic.MessageParam{
+	_, err := c.CreateMessage(context.Background(), "", []anthropic.MessageParam{
 		anthropic.NewUserMessage(anthropic.NewTextBlock("prompt")),
 	}, nil)
 	if err == nil {

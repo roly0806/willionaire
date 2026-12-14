@@ -85,8 +85,11 @@ type Tool interface {
 //
 // pkg/llm.ClaudeCaller.CreateMessage 的方法簽章剛好符合，透過結構化型別自動
 // 滿足這個介面，不需要 pkg/llm import 這個套件。
+//
+// system 參數是 system prompt 文字（空字串代表不帶）。它是 agent 層級的行為設定，
+// 不是 transport 細節，所以由 Loop 持有並每輪傳入，而不是塞進 ClaudeCaller 內部。
 type MessageCreator interface {
-	CreateMessage(ctx context.Context, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error)
+	CreateMessage(ctx context.Context, system string, messages []anthropic.MessageParam, tools []anthropic.ToolUnionParam) (*anthropic.Message, error)
 }
 
 // Status 代表 Loop.Run 結束時的最終業務狀態。
@@ -129,6 +132,13 @@ type Loop struct {
 	Caller MessageCreator
 	Tools  map[string]Tool
 	Logger *slog.Logger
+
+	// SystemPrompt 是每輪 CreateMessage 都會帶上的 system prompt；空字串代表不帶。
+	// Loop 只負責把它原樣傳下去，不知道也不該知道內容是什麼——領域專屬的內容
+	// （例如台股分析的角色設定）由組裝層（cmd/main.go）決定並注入，讓 pkg/workflow
+	// 維持與領域、工具無關。NewLoop 不接收這個參數（預設為空），呼叫端建立後直接
+	// 設定欄位，跟 Logger、MaxSteps 一樣是可調的組態，也避免改動所有 NewLoop 呼叫處。
+	SystemPrompt string
 
 	// MaxSteps 固定採用 DESIGN.md 規定的 5，不對外開放調整，避免保險絲形同虛設。
 	MaxSteps int
@@ -208,7 +218,7 @@ func (l *Loop) Run(ctx context.Context, userQuestion string) (*Result, error) {
 	for step := 1; step <= maxSteps; step++ {
 		l.Logger.Info("workflow: 開始新一輪", "step", step, "maxSteps", maxSteps, "historyLen", len(messages))
 
-		resp, err := l.Caller.CreateMessage(ctx, messages, l.toolParams)
+		resp, err := l.Caller.CreateMessage(ctx, l.SystemPrompt, messages, l.toolParams)
 		if err != nil {
 			// 2026-10-26 設計決策：這裡刻意不重試。舊版 guardrail.ParseWithRetry
 			// 連「caller 回傳 error」這種 API 層失敗都會重試，但依 Stage 2 筆記

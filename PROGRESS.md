@@ -15,6 +15,30 @@
 
 ---
 
+## 已完成（2026-12-14：真實 API 測試前的準備——`.env` 載入、max_tokens、system prompt）
+
+背景：使用者即將申請 `ANTHROPIC_API_KEY` 做第一次真實端到端測試，先把測試前該備妥的東西做完。**此時 key 仍未取得，本次一樣只靠 unit test 驗證**（另外用假 key 手動驗證過 `.env` 確實有被載入：請求實際送到 Anthropic 並收到 401，而非「缺少認證」）。
+
+**金鑰管理**
+- 新增 `.env.example`（進版控，只有變數名稱）；`.gitignore` 加入 `.env`（不進版控）。使用者自己 `cp .env.example .env` 填入 key。
+- `cmd/main.go` 啟動時呼叫 `godotenv.Load()`（新增依賴 `github.com/joho/godotenv v1.5.1`）：**不覆蓋**已存在的環境變數（shell 的真實 export 優先）；`.env` 不存在視為正常、不報錯。必須在建構 `ClaudeCaller`/`FinMindClient` 之前執行，因為它們建構時就讀環境變數。
+- FinMind 維持免費公開端點（300 req/hr），`FINMIND_API_TOKEN` 在 `.env.example` 中以註解列為選填。
+- `README.md` 補上快速開始與環境變數說明。
+
+**參數**
+- `pkg/llm` `defaultMaxTokens` 1024 → **4096**（只是上限，只按實際輸出計費）。原因：繁中分析報告容易超過 1024，而 `workflow` 遇到 `stop_reason=max_tokens` 會直接報錯。`defaultRequestTimeout` 仍是 60 秒，最壞情況（4096 滿輸出）可能接近，**若實測遇到 timeout 再調高（例如 120 秒）**。`maxSteps` 維持 5。
+
+**System Prompt**
+- 內容放在 `cmd/prompts/system.md`，由 `cmd/main.go` 用 `//go:embed` 嵌入並設定 `loop.SystemPrompt`。**放在 `cmd/` 而非 `pkg/workflow` 或 `pkg/prompts` 的理由**（`main.go` 的 `systemPrompt` 變數上方也有註解）：prompt 含台股與 `get_daily_kline` 等領域專屬內容，放進 `pkg/workflow` 會破壞「workflow 與領域/工具無關」的邊界；目前只有一份 prompt、一個使用者，不值得開 `pkg/prompts`（出現第二份以上且多處共用時再抽出）。
+- 簽章變更：`workflow.MessageCreator.CreateMessage` 與 `llm.ClaudeCaller.CreateMessage` 新增 `system string` 參數（空字串＝不帶 system 欄位）。`Loop` 新增 `SystemPrompt string` 欄位（`NewLoop` 簽章不變，建立後直接設欄位），每輪原樣傳下去。
+- prompt 內容刻意簡短：角色與資料邊界（防幻覺）、工作方式（先取資料、失敗先補救）、四段式回答格式、免責聲明。`ask_user`/`give_up` 的觸發條件已在各自的 `Description()` 裡，system prompt 沒有重複寫，避免兩處飄移。**第一版寫短，等真實測試觀察到模型偏差再補規則。**
+- 測試：`pkg/workflow` 新增 2 個（每輪都帶 SystemPrompt、預設為空）；`pkg/llm` 驗證 system 有送出、空字串時省略該欄位。
+- **驗證**：`go build`/`go vet`/`go test`/`gofmt -l .` 全過。
+
+**拿到 key 之後的第一次真實測試要觀察的重點**：(1) `defaultClaudeModel`（`ModelClaudeSonnet5`）是否可用；(2) 回應是否被 `max_tokens` 截斷；(3) 模型是否正確呼叫 `get_daily_kline`，有沒有過早 `give_up`/`ask_user`；(4) system prompt 的格式要求是否被遵守。
+
+---
+
 ## 已確認（2026-10-26：Stage 1+2 架構重構拍板，準備開始落地）
 
 背景：使用者已經學完 Stage 1（`TOOL_USE.md`）、Stage 2（`STOP_REASON_FALLBACK.md`）、Stage 3（`STRUCTURED_OUTPUT.md`），但程式碼仍停留在 Stage 0 等級（純文字 prompt 進出、自製 JSON Status 列舉、字串拼接歷史）。討論後拍板以下決策：
@@ -300,7 +324,7 @@ Day3 主要實作完成後，使用者做了一次 code review，討論出以下
 3. **Stage 1+2 重構的已知限制**（詳見上方步驟 4 完成記錄）可以挑選接續：
    - `max_tokens`/`model_context_window_exceeded` 的自動處理（接續生成／壓縮歷史）尚未實作在 `pkg/llm`，對應 Stage 2 筆記「Ensuring complete responses」那節與 Roadmap 開頭列的已知缺口；也對應 `docs/WILLY_STUDY_ROADMAP.md` 的 Stage 4（`TASK_BUDGET.md`）。
    - `refusal` 目前直接報錯，沒有「換個問法重試」或「fallback 模型」邏輯。
-   - System Prompt（`anthropic.MessageNewParams.System`）目前完全沒用到，若想微調模型整體傾向（例如 Stage 2 筆記核心概念 5 提到的「別太早放棄」），需要擴充 `pkg/llm.CreateMessage` 的簽章。
+   - ~~System Prompt 目前完全沒用到~~ → 2026-12-14 已實作（`cmd/prompts/system.md` + `Loop.SystemPrompt`，見上方「已完成（2026-12-14）」）；後續依真實測試行為微調內容即可。
 4. **Stage 3（Structured Output）跟這次重構的整合**：依先前決議，本輪刻意排除，`docs/WILLY_STUDY_ROADMAP.md` 的 Stage 3 筆記（待補）與這次的 terminal tools／最終報告格式怎麼整合，留到下一輪討論；可以考慮的方向例如：`COMPLETED` 時是否要用 `output_config`/strict tool use 強制最終報告的格式（目前 `Result.Message` 只是自由文字）。
 5. Execution Tracing：`workflow` 層用 `pkg/logger`（`slog`）記錄每個 step 的結果（模型回應的 `stopReason`、工具執行成功/失敗、退場狀態），細節見 `pkg/workflow/workflow.go` 的 `Run`/`handleToolUse`。
 6. 實作完一小段就跑 `go build ./...`、`go vet ./...`、`go test ./...`（必要時 `gofmt -l .`）確認可編譯且測試通過，並更新本檔案的「已完成」與「待辦」區塊。

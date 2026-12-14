@@ -2,7 +2,10 @@ module github.com/roly/willionaire
 
 go 1.27.1
 
-require github.com/anthropics/anthropic-sdk-go v1.80.0
+require (
+	github.com/anthropics/anthropic-sdk-go v1.80.0
+	github.com/joho/godotenv v1.5.1
+)
 
 require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
